@@ -29,6 +29,13 @@ function sortRunMeld(tiles) {
   const min = sorted[0].num;
   const max = sorted[sorted.length - 1].num;
 
+  // Jokers the caller placed before the first non-joker tile (e.g. dragged
+  // to the front of 6-7-8-* to make it *-6-7-8) — leftover jokers beyond
+  // what's needed to fill internal gaps honor that side instead of always
+  // snapping to the high end.
+  const firstRestIdx = tiles.findIndex((t) => !t.joker);
+  const leadingJokers = tiles.slice(0, firstRestIdx).filter((t) => t.joker).length;
+
   const pool = [...jokers];
   const seq = [];
   for (let n = min; n <= max; n++) {
@@ -37,7 +44,29 @@ function sortRunMeld(tiles) {
     else if (pool.length) seq.push(pool.pop());
     else return tiles; // gap too big for available jokers, leave as-is
   }
-  seq.push(...pool); // leftover jokers extend the run at the end
+  // Leftover jokers extend the run — toward the low end first if that's
+  // where they were dragged, then upward while room below 13, then
+  // downward while room above 1. Never past 13 or before 1.
+  let hi = max;
+  let lo = min;
+  let lead = Math.min(leadingJokers, pool.length);
+  while (lead > 0 && lo > 1) {
+    lo--;
+    seq.unshift(pool.pop());
+    lead--;
+  }
+  while (pool.length) {
+    if (hi < 13) {
+      hi++;
+      seq.push(pool.pop());
+    } else if (lo > 1) {
+      lo--;
+      seq.unshift(pool.pop());
+    } else {
+      seq.push(...pool); // no room either side — meld invalid, leave as-is for validation
+      break;
+    }
+  }
   return seq;
 }
 
@@ -65,6 +94,7 @@ export default function Game({ gs, toast }) {
   const lastLiveEmit = useRef(0);
   const liveTimer = useRef(null);
   const lastTickSecond = useRef(null);
+  const pendingSendRef = useRef(null);
   const [muted, setMutedState] = useState(isMuted());
 
   boardRef.current = board;
@@ -131,6 +161,18 @@ export default function Game({ gs, toast }) {
     }
   }, [now, myTurn, gs.turnDeadline]);
 
+  // Flush any throttled liveBoard update immediately once the clock is
+  // almost out, so the server's `pendingPlay` snapshot (used by autoPass)
+  // reflects your very last move instead of a stale, pre-move one — otherwise
+  // a play finished right as time runs out can get discarded as invalid.
+  useEffect(() => {
+    if (!myTurn || !gs.turnDeadline || !pendingSendRef.current) return;
+    if (gs.turnDeadline - now <= 1000) {
+      clearTimeout(liveTimer.current);
+      pendingSendRef.current();
+    }
+  }, [now, myTurn, gs.turnDeadline]);
+
   // ---- live board relay (throttled) ----
   // Also keeps the server's `pendingPlay` snapshot up to date so that if the
   // turn timer runs out mid-arrangement, the server can validate and accept
@@ -138,6 +180,7 @@ export default function Game({ gs, toast }) {
   const emitLive = useCallback((b, r) => {
     const send = () => {
       lastLiveEmit.current = Date.now();
+      pendingSendRef.current = null;
       socket.emit('liveBoard', {
         board: b.map((m) => m.tiles.map((t) => t.id)),
         hand: (r || rackRef.current).filter(Boolean).map((t) => t.id),
@@ -145,8 +188,12 @@ export default function Game({ gs, toast }) {
     };
     clearTimeout(liveTimer.current);
     const elapsed = Date.now() - lastLiveEmit.current;
-    if (elapsed > 200) send();
-    else liveTimer.current = setTimeout(send, 220 - elapsed);
+    if (elapsed > 200) {
+      send();
+    } else {
+      pendingSendRef.current = send;
+      liveTimer.current = setTimeout(send, 220 - elapsed);
+    }
   }, []);
 
   // ---- drag engine (pointer events => works with touch) ----
