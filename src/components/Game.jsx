@@ -117,7 +117,7 @@ export default function Game({ gs, toast }) {
       return next;
     });
 
-    const turnKey = `${gs.turn}:${gs.started}`;
+    const turnKey = `${gs.turn}:${gs.started}:${gs.turnDeadline}`;
     const isNewTurn = prevTurnKey.current !== turnKey;
     prevTurnKey.current = turnKey;
 
